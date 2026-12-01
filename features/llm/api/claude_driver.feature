@@ -860,3 +860,49 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
     And the log has entries matching:
       | event               | provider | cycles | output-tokens |
       | :claude/driver-exit | claude   | 1      | 9             |
+
+  @wip
+  Scenario: the system prompt does not repeat the tools that MCP lists (isaac-yrua)
+    Given a fake Claude Code on the path scripted with:
+      | cycle | kind | payload |
+      | 1     | text | hello   |
+    When the user sends "hi" on session "main"
+    Then the response is "hello"
+    And the system prompt sent to the fake Claude Code contains "Think hard."
+    And the system prompt sent to the fake Claude Code does not contain "## Tools"
+
+  @wip
+  Scenario: a call to a name Claude Code does not know is logged as rejected, by the name the model used (isaac-yrua)
+    Given a fake Claude Code on the path scripted with:
+      | cycle | kind              | payload                                                                                                                                                         |
+      | 1     | rejected_tool_use | {"name":"exec__run","input":{"command":"echo longwave"},"error":"<tool_use_error>Error: No such tool available: exec__run</tool_use_error>"} |
+      | 2     | text              | no shell here                                                                                                                                                   |
+    When the user sends "run it" on session "main"
+    Then the response is "no shell here"
+    And the log has entries matching:
+      | event                      | level | provider | tool      | reason        |
+      | :claude/tool-call-rejected | :warn | claude   | exec__run | :unknown-tool |
+
+  @wip
+  Scenario: a call with arguments Claude Code refuses is logged as rejected, with its prefix kept (isaac-yrua)
+    Given a fake Claude Code on the path scripted with:
+      | cycle | kind              | payload                                                                                                                                                                             |
+      | 1     | rejected_tool_use | {"name":"mcp__isaac__exec__run","input":{"cmd":"echo longwave"},"error":"<tool_use_error>InputValidationError: The required parameter `command` is missing</tool_use_error>"} |
+      | 2     | text              | that did not work                                                                                                                                                                   |
+    When the user sends "run it" on session "main"
+    Then the response is "that did not work"
+    And the log has entries matching:
+      | event                      | level | provider | tool                  | reason         |
+      | :claude/tool-call-rejected | :warn | claude   | mcp__isaac__exec__run | :invalid-input |
+
+  @wip
+  Scenario: a call that reaches Isaac is not logged as rejected (isaac-yrua)
+    Given a fake Claude Code on the path scripted with:
+      | cycle | kind     | payload                                                     |
+      | 1     | tool_use | {"name":"exec__run","input":{"command":"exit 3"}} |
+      | 2     | text     | it failed                                                   |
+    When the user sends "run it" on session "main"
+    Then the response is "it failed"
+    And the log has no entries matching:
+      | event                      |
+      | :claude/tool-call-rejected |
