@@ -14,6 +14,7 @@
     [isaac.foundation.config.env :as env]
     [isaac.foundation.logger :as log]
     [isaac.provider.claude-code.mcp-listener :as mcp-listener]
+    [isaac.provider.claude-code.mcp-route :as mcp-route]
     [isaac.provider.claude-code.quota :as quota]))
 
 ;; region ----- Test Hooks -----
@@ -191,17 +192,10 @@
        (remove str/blank?)
        (str/join "\n\n")))
 
-(defn- tool-defs-text [request]
-  (when (seq (:tools request))
-    (str "## Tools\n" (json/generate-string (:tools request)))))
-
 (defn- build-system-prompt
   "Tools are native MCP; never teach a textual tool-call protocol."
   [request]
-  (str/join "\n\n"
-            (remove str/blank?
-                    [(system-text request)
-                     (tool-defs-text request)])))
+  (system-text request))
 
 (defn- conversation->prompt-text [request]
   (let [role-lines (for [{:keys [role content]} (conversation-messages request)]
@@ -450,7 +444,7 @@
       (subs s (count "mcp__isaac__"))
       s)))
 
-(defn- register-mcp-turn! [cfg request]
+(defn- register-mcp-turn! [cfg request run]
   (let [turn-id (str (java.util.UUID/randomUUID))
         tools   (mapv (fn [t]
                         (let [fn* (or (:function t) t)]
@@ -463,15 +457,18 @@
       (mcp-turns/register! turn-id {:session-key (:session-key cfg)
                                     :tool-fn     tool-fn
                                     :tools       tools})
+      (mcp-route/observe-calls! turn-id #(swap! (:received @run) conj %))
       (let [{:keys [url nonce]} (mcp-listener/start! turn-id)]
         {:turn-id turn-id :nonce nonce :path (write-mcp-config! url nonce)})
       (catch Exception e
         (try (mcp-listener/stop! turn-id) (catch Exception _))
+        (mcp-route/stop-observing! turn-id)
         (mcp-turns/clear! turn-id)
         (throw e)))))
 
 (defn- cleanup-mcp-turn! [{:keys [turn-id path]}]
   (when turn-id
+    (mcp-route/stop-observing! turn-id)
     (try (mcp-listener/stop! turn-id) (catch Exception _))
     (try (mcp-turns/clear! turn-id) (catch Exception _))
     (delete-mcp-config! path)))
@@ -513,7 +510,7 @@
       (filterv #(= 1 (:cycle %)) script))))
 
 (defn- parse-payload [kind payload]
-  (if (and (#{"tool_use" "usage" "delta_usage" "result_usage" "mcp_status" "rate_limit"} kind)
+  (if (and (#{"tool_use" "rejected_tool_use" "usage" "delta_usage" "result_usage" "mcp_status" "rate_limit"} kind)
            (string? payload)
            (str/starts-with? (str/trim payload) "{"))
     (try (json/parse-string payload true)
@@ -535,6 +532,8 @@
         tools        (keep #(when (= "tool_use" (:kind %))
                               (parse-payload "tool_use" (:payload %)))
                            rows)
+        rejected    (keep #(when (= "rejected_tool_use" (:kind %))
+                              (parse-payload "rejected_tool_use" (:payload %))) rows)
         usage        (some #(when (= "usage" (:kind %))
                               (parse-payload "usage" (:payload %)))
                            rows)
@@ -590,8 +589,10 @@
                                  :input (or (:input p) (:arguments p) {})})
                               tools)
             text-block  (when text {:type "text" :text text})
+            rejected-blocks (mapv (fn [p] {:type "tool_use" :id (or (:id p) (str (java.util.UUID/randomUUID)))
+                                           :name (:name p) :input (:input p) :error (:error p)}) rejected)
             content     (vec (concat (when (and text-block (seq tool-blocks)) [text-block])
-                                     tool-blocks
+                                     tool-blocks rejected-blocks
                                      (when (and text-block (empty? tool-blocks)) [text-block])))]
         {:init         init
          :body         (concat
@@ -600,9 +601,13 @@
                                  :delta {:type "thinking_delta" :thinking t}})
                               thinking)
                          (when (seq content)
-                           [{:type    "assistant"
-                             :message (cond-> {:content content :usage (or usage {})}
-                                        message-id (assoc :id message-id))}]))
+                           (concat [{:type "assistant"
+                                     :message (cond-> {:content content :usage (or usage {})}
+                                                message-id (assoc :id message-id))}]
+                                   (when (seq rejected-blocks)
+                                     [{:type "user" :message {:content
+                                       (mapv (fn [b] {:type "tool_result" :tool_use_id (:id b)
+                                                      :is_error true :content (:error b)}) rejected-blocks)}}]))))
          :result-event {:type   "result"
                         :result (or result-text text "")
                         :usage  (or result-usage usage {})}}))))
@@ -686,17 +691,19 @@
                                                         :name      (isaac-tool-name (:name b))
                                                         :arguments (or (:input b) (:arguments b) {})
                                                         :raw       b})
-                                                     (mapcat event-tool-uses body))
+                                                     (remove :error (mapcat event-tool-uses body)))
               aside                            (some #(when (= "text" (:kind %)) (:payload %)) rows)
               hook                             @on-driven-tool-cycle*]
           (when (and hook (seq tcs) (not @tools-in-result-only?*))
             (hook :before aside tcs))
           (doseq [evt body
                   b   (event-tool-uses evt)]
-            (when-let [f @drive-tool-fn*]
-              (try
-                (f (isaac-tool-name (:name b)) (or (:input b) (:arguments b) {}))
-                (catch Exception _))))
+            (when-not (:error b)
+              (swap! (:received @run) conj {:id (:id b) :name (:name b)})
+              (when-let [f @drive-tool-fn*]
+                (try
+                  (f (isaac-tool-name (:name b)) (or (:input b) (:arguments b) {}))
+                  (catch Exception _)))))
           (when (and hook (seq tcs) (not @tools-in-result-only?*))
             (hook :after aside tcs))
           (let [tail (when (or last? (:terminated? @run))
@@ -729,7 +736,7 @@
     (and (seq lines) (not (every? envelope-stdin-line? lines)))))
 
 (defn- new-run []
-  (let [run (atom {:proc nil :terminated? false})]
+  (let [run (atom {:proc nil :terminated? false :received (atom [])})]
     (reset! last-run* run)
     run))
 
@@ -1149,13 +1156,42 @@
     {:error :cancelled :cancelled? true :message "cancelled"
      :usage (sum-usages usages) :cycle-usages usages}))
 
+(defn- rejection-reason [text]
+  (cond
+    (str/includes? text "No such tool available") :unknown-tool
+    (str/includes? text "InputValidationError") :invalid-input
+    :else :other))
+
+(defn- log-rejected-tool-calls! [events received]
+  (let [uses (into {} (for [event events
+                            block (get-in (unwrap-stream-event event) [:message :content])
+                            :when (= "tool_use" (:type block))]
+                        [(:id block) (:name block)]))
+        reached-ids (set (keep :id received))
+        fallback (frequencies (map (comp isaac-tool-name :name) (remove :id received)))]
+    (reduce
+      (fn [remaining event]
+        (reduce
+          (fn [remaining block]
+            (let [name (get uses (:tool_use_id block))
+                  error? (or (:is_error block) (:isError block))]
+              (if (and name error? (not (contains? reached-ids (:tool_use_id block))))
+                (if (pos? (get remaining (isaac-tool-name name) 0))
+                  (update remaining (isaac-tool-name name) dec)
+                  (do (log/warn :claude/tool-call-rejected :provider "claude"
+                                :tool name :reason (rejection-reason (str (:content block))))
+                      remaining))
+                remaining)))
+          remaining (get-in (unwrap-stream-event event) [:message :content])))
+      fallback events)))
+
 (defn- invoke!
   ([cfg request streaming?] (invoke! cfg request streaming? (fn [_])))
   ([cfg request streaming? on-line]
   (let [driven (driven? request)
         run    (new-run)
         mcp    (try
-                 (when driven (register-mcp-turn! cfg request))
+                 (when driven (register-mcp-turn! cfg request run))
                  (catch Exception e {:init-error e}))]
     (let [result
           (try
@@ -1172,6 +1208,7 @@
                           {:exit 1 :out "" :err "Claude Code MCP unavailable"}
                           (run-process! run argv env input on-line))
                 events  (parse-stream-events (:out result))
+                _       (when driven (log-rejected-tool-calls! events @(:received @run)))
                 _       (doseq [event events] (quota/record! (:provider-id cfg) event))
                 init    (init-event events)
                 weather (cli-weather result events)]

@@ -746,6 +746,45 @@
                      :messages [{:role "user" :content "ping"}]})]
         (should= "mcp-loop-ok" (:content res)))))
 
+  (it "logs rejected tool calls without arguments or CLI error text (isaac-yrua)"
+    (sut/set-fake-cli! [{:cycle 1 :kind "rejected_tool_use"
+                         :payload "{\"name\":\"mcp__isaac__exec__run\",\"input\":{\"command\":\"private-argument\"},\"error\":\"InputValidationError: private-error\"}"}
+                        {:cycle 2 :kind "text" :payload "no shell"}])
+    (log/capture-logs
+      (let [res (driven-turn!)
+            entries (filter #(= :claude/tool-call-rejected (:event %)) @log/captured-logs)]
+        (should= "no shell" (:content res))
+        (should= 1 (count entries))
+        (should= {:event :claude/tool-call-rejected :level :warn :provider "claude"
+                  :tool "mcp__isaac__exec__run" :reason :invalid-input}
+                 (select-keys (first entries) [:event :level :provider :tool :reason]))
+        (should-not (str/includes? (pr-str entries) "private-argument"))
+        (should-not (str/includes? (pr-str entries) "private-error")))))
+
+  (it "does not misclassify an MCP tool error as a CLI rejection (isaac-yrua)"
+    (sut/set-stub! (constantly {:exit 0 :out (ndjson
+      [{:type "assistant" :message {:content [{:type "tool_use" :id "used-1"
+                                                 :name "mcp__isaac__exec__run" :input {:command "exit 3"}}]}}
+       {:type "user" :message {:content [{:type "tool_result" :tool_use_id "used-1"
+                                            :is_error true :content "Error: exit 3"}]}}
+       {:type "result" :result "it failed"}]) :err ""}))
+    (let [seen (atom [])]
+      (with-redefs [mcp-listener/start! (fn [turn-id]
+                                          (isaac.provider.claude-code.mcp-route/dispatch
+                                            turn-id (json/generate-string
+                                              {:method "tools/call" :id 1
+                                               :params {:name "exec__run" :arguments {:command "exit 3"}
+                                                        :_meta {"claudecode/toolUseId" "used-1"}}}))
+                                          {:url "http://127.0.0.1:1" :nonce "test"})]
+        (log/capture-logs
+          (let [api (sut/make "claude" {:command "claude" :tool-fn (fn [name args]
+                                                                       (swap! seen conj [name args])
+                                                                       "Error: exit 3")})]
+            (api/chat api {:model "sonnet" :tools [{:type "function" :function {:name "exec__run"}}]
+                           :messages [{:role "user" :content "run it"}]})
+            (should= 1 (count @seen))
+            (should= [] (filterv #(= :claude/tool-call-rejected (:event %)) @log/captured-logs)))))))
+
   (it "fake CLI emits every scripted cycle in one process with a single result event"
     (sut/set-fake-cli! [{:cycle 1 :kind "tool_use" :payload "{\"name\":\"mcp__isaac__exec__run\",\"input\":{\"command\":\"echo one\"}}"}
                         {:cycle 2 :kind "tool_use" :payload "{\"name\":\"mcp__isaac__exec__run\",\"input\":{\"command\":\"echo two\"}}"}

@@ -130,6 +130,17 @@
       (should-not (some #(str/includes? (str %) "User: yo") argv))
       (should= "User: yo" (:in inv))))
 
+  (it "does not repeat MCP tool definitions in --system-prompt (isaac-yrua)"
+    (sut/clear-invocations!)
+    (sut/chat {:model "sonnet"
+               :tools [{:type "function" :function {:name "unique_doodad_tool" :description "secret schema"}}]
+               :messages [{:role "system" :content "Be wise."}
+                          {:role "user" :content "yo"}]}
+              "claude" {:command "claude"})
+    (let [argv   (:argv (first (sut/invocations)))
+          system (nth argv (inc (.indexOf argv "--system-prompt")))]
+      (should= "Be wise." system)))
+
   (it "puts the conversation on stdin so large transcripts do not blow ARG_MAX"
     (sut/clear-invocations!)
     (let [body (apply str (repeat 100 "the reef is long. "))]

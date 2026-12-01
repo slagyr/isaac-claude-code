@@ -4,6 +4,14 @@
     [cheshire.core :as json]
     [clojure.java.io :as io]))
 
+(defonce ^:private call-observers* (atom {}))
+
+(defn observe-calls! [turn-id f]
+  (swap! call-observers* assoc turn-id f))
+
+(defn stop-observing! [turn-id]
+  (swap! call-observers* dissoc turn-id))
+
 (defn handle-turn [turn-id message]
   ((requiring-resolve 'isaac.agent.mcp.turns/handle) turn-id message))
 
@@ -39,7 +47,13 @@
       {:status 202 :body nil}
 
       :else
-      {:status 200 :body (json/generate-string (or (handle-turn turn-id body) {}))})))
+      (do
+        (when (and (= "tools/call" (:method message)) (get @call-observers* turn-id))
+          ((get @call-observers* turn-id)
+           {:id (or (get-in message [:params :_meta :claudecode/toolUseId])
+                    (get-in message [:params :_meta "claudecode/toolUseId"]))
+            :name (get-in message [:params :name])}))
+        {:status 200 :body (json/generate-string (or (handle-turn turn-id body) {}))}))))
 
 (defn handle [request]
   (let [turn-id (or (get-in request [:route-params :id])

@@ -861,7 +861,6 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
       | event               | provider | cycles | output-tokens |
       | :claude/driver-exit | claude   | 1      | 9             |
 
-  @wip
   Scenario: the system prompt does not repeat the tools that MCP lists (isaac-yrua)
     Given a fake Claude Code on the path scripted with:
       | cycle | kind | payload |
@@ -871,7 +870,6 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
     And the system prompt sent to the fake Claude Code contains "Think hard."
     And the system prompt sent to the fake Claude Code does not contain "## Tools"
 
-  @wip
   Scenario: a call to a name Claude Code does not know is logged as rejected, by the name the model used (isaac-yrua)
     Given a fake Claude Code on the path scripted with:
       | cycle | kind              | payload                                                                                                                                                         |
@@ -883,7 +881,6 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
       | event                      | level | provider | tool      | reason        |
       | :claude/tool-call-rejected | :warn | claude   | exec__run | :unknown-tool |
 
-  @wip
   Scenario: a call with arguments Claude Code refuses is logged as rejected, with its prefix kept (isaac-yrua)
     Given a fake Claude Code on the path scripted with:
       | cycle | kind              | payload                                                                                                                                                                             |
@@ -895,7 +892,6 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
       | event                      | level | provider | tool                  | reason         |
       | :claude/tool-call-rejected | :warn | claude   | mcp__isaac__exec__run | :invalid-input |
 
-  @wip
   Scenario: a call that reaches Isaac is not logged as rejected (isaac-yrua)
     Given a fake Claude Code on the path scripted with:
       | cycle | kind     | payload                                                     |

@@ -653,6 +653,16 @@
     (g/should (seq invocations))
     (g/should (some #(empty? (match-invocation-table % table)) invocations))))
 
+(defn system-prompt-sent-contains [text]
+  (session-steps/await-turn!)
+  (g/should (some #(str/includes? (or (system-prompt-arg (:argv %)) "") text)
+                  (claude-cli/invocations))))
+
+(defn system-prompt-sent-does-not-contain [text]
+  (session-steps/await-turn!)
+  (g/should-not (some #(str/includes? (or (system-prompt-arg (:argv %)) "") text)
+                      (claude-cli/invocations))))
+
 (defn fake-claude-code-invoked-exactly-once []
   (session-steps/await-turn!)
   (g/should= 1 (count (claude-cli/invocations))))
@@ -697,6 +707,10 @@
   isaac.provider.claude-code.claude-cli-steps/claude-code-manifest-declares-no-cli-commands)
 (defthen "the fake Claude Code was terminated" isaac.provider.claude-code.claude-cli-steps/fake-claude-code-was-terminated)
 (defthen "the fake Claude Code was invoked with:" isaac.provider.claude-code.claude-cli-steps/fake-claude-code-invoked-with)
+(defthen "the system prompt sent to the fake Claude Code contains {text:string}"
+  isaac.provider.claude-code.claude-cli-steps/system-prompt-sent-contains)
+(defthen "the system prompt sent to the fake Claude Code does not contain {text:string}"
+  isaac.provider.claude-code.claude-cli-steps/system-prompt-sent-does-not-contain)
 (defthen "the fake Claude Code was invoked exactly once" isaac.provider.claude-code.claude-cli-steps/fake-claude-code-invoked-exactly-once)
 (defthen "the turn result is:" isaac.provider.claude-code.claude-cli-steps/turn-result-table)
 

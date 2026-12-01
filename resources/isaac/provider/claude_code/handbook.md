@@ -163,6 +163,16 @@ its own per-invocation title-generation side call even with
   `mcp__isaac__exec__run`.** It shouldn't reach the transcript that way —
   the driver strips the `mcp__isaac__` prefix before recording. Seeing the
   raw prefixed name anywhere is a bug to report, not expected behavior.
+- **The model made a tool call but Isaac executed none.** Search `isaac logs`
+  for `:claude/tool-call-rejected` (warn). Its `:tool` is the exact name the
+  model sent, including any `mcp__isaac__` prefix. `:reason :unknown-tool`
+  means Claude Code reported “No such tool available” (check the MCP name);
+  `:invalid-input` means Claude Code reported `InputValidationError` (check
+  the tool schema); `:other` means a different error before the MCP listener.
+  The entry deliberately omits arguments and error text to avoid logging
+  message content. A tool that reached Isaac and failed there is not a
+  rejection; inspect its normal MCP/tool logs instead. Tools are listed over
+  MCP only, not duplicated in the system prompt.
 - **A crew's quarters accumulate a stray title/session artifact.** That's
   the title side-call's known cost (above) — not a leak to chase down.
 - **Multiple tool calls in one cycle look like they respawned the CLI.**
