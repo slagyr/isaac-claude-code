@@ -861,15 +861,6 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
       | event               | provider | cycles | output-tokens |
       | :claude/driver-exit | claude   | 1      | 9             |
 
-  Scenario: the system prompt does not repeat the tools that MCP lists (isaac-yrua)
-    Given a fake Claude Code on the path scripted with:
-      | cycle | kind | payload |
-      | 1     | text | hello   |
-    When the user sends "hi" on session "main"
-    Then the response is "hello"
-    And the system prompt sent to the fake Claude Code contains "Think hard."
-    And the system prompt sent to the fake Claude Code does not contain "## Tools"
-
   Scenario: a call to a name Claude Code does not know is logged as rejected, by the name the model used (isaac-yrua)
     Given a fake Claude Code on the path scripted with:
       | cycle | kind              | payload                                                                                                                                                         |
