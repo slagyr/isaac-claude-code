@@ -204,6 +204,25 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
       | event                   |
       | :claude/driver-fallback |
 
+  @wip
+  Scenario: a weekly limit is a wall, not an MCP outage (isaac-etqx)
+    "You've hit your weekly limit" is the sentence the CLI used on zanebot.
+    It is the same wall as a session limit. The :mcp-unavailable catch-all
+    stays for a real MCP failure, and a wall walks the crew's model fallback.
+    Given a fake Claude Code on the path scripted with:
+      | cycle | kind         | payload                                                      |
+      | 1     | error_result | You've hit your weekly limit · resets 2am (America/Phoenix) |
+    When the user sends "run it" on session "main"
+    Then the turn result is "suspended"
+    And a turn marker exists for session "main" with:
+      | key       | value |
+      | suspended | true  |
+      | reason    | :wall |
+    And the fake Claude Code was invoked exactly once
+    And the log has no entries matching:
+      | event                   |
+      | :claude/driver-fallback |
+
   Scenario: MCP failing to come up suspends the turn as weather, not a fenced reply (isaac-izc1)
     Fence mode is gone: a driven turn that can't bring MCP up doesn't fall back
     to a hand-parsed text reply and it doesn't end :llm-error either. It's
