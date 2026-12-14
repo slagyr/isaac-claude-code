@@ -204,7 +204,6 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
       | event                   |
       | :claude/driver-fallback |
 
-  @wip
   Scenario: a weekly limit is a wall, not an MCP outage (isaac-etqx)
     "You've hit your weekly limit" is the sentence the CLI used on zanebot.
     It is the same wall as a session limit. The :mcp-unavailable catch-all

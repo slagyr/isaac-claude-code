@@ -266,8 +266,8 @@
 
 (def ^:private limit-failure-re
   "The CLI's own words for a seat that has run out of window: the subscription
-   session limit, an API usage limit, or a plain rate limit."
-  #"(?i)session limit|usage limit|usage_limit_reached|rate[ _]limit|too many requests|credit balance|quota exceeded")
+   session or weekly limit, an API usage limit, or a plain rate limit."
+  #"(?i)session limit|weekly limit|usage limit|usage_limit_reached|rate[ _]limit|too many requests|credit balance|quota exceeded")
 
 (def ^:private cli-auth-failure-re
   "Login trouble the CLI reports for itself. Narrower than `auth-failure-re`:
