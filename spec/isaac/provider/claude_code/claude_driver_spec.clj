@@ -578,8 +578,8 @@
     (it "registers cleanup on the process host even when a turn has an embedded host"
       (let [hooks (atom [])
             path (atom nil)]
-        (some-> @@#'sut/mcp-config-dir* java.nio.file.Files/deleteIfExists)
-        (reset! @#'sut/mcp-config-dir* nil)
+        (some-> @@#'sut/private-dir* java.nio.file.Files/deleteIfExists)
+        (reset! @#'sut/private-dir* nil)
         (reset! @#'sut/shutdown-cleanup-registered?* false)
         (with-redefs [host/on-shutdown! (fn [f] (swap! hooks conj [host/*host* f]))]
           (binding [host/*host* (host/embedded-host {})]

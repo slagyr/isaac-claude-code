@@ -380,22 +380,22 @@
     (java.nio.file.attribute.PosixFilePermissions/fromString perms)))
 
 (def ^:private no-follow (into-array java.nio.file.LinkOption [java.nio.file.LinkOption/NOFOLLOW_LINKS]))
-(defonce ^:private mcp-config-dir* (atom nil))
-(defonce ^:private live-mcp-configs* (atom #{}))
+(defonce ^:private private-dir* (atom nil))
+(defonce ^:private live-private-files* (atom #{}))
 (defonce ^:private shutdown-cleanup-registered?* (atom false))
 
-(defn- delete-mcp-config! [path]
+(defn- delete-private-file! [path]
   (when path
     (try
       (java.nio.file.Files/deleteIfExists (.toPath (java.io.File. ^String path)))
       (catch Exception e
-        (log/warn :claude/mcp-config-delete-failed :error (.getMessage e))))
-    (swap! live-mcp-configs* disj path)))
+        (log/warn :claude/private-file-delete-failed :error (.getMessage e))))
+    (swap! live-private-files* disj path)))
 
-(defn- delete-mcp-configs! []
-  (locking mcp-config-dir*
-    (run! delete-mcp-config! @live-mcp-configs*)
-    (when-let [dir @mcp-config-dir*]
+(defn- delete-private-files! []
+  (locking private-dir*
+    (run! delete-private-file! @live-private-files*)
+    (when-let [dir @private-dir*]
       (try (java.nio.file.Files/deleteIfExists dir) (catch Exception _)))))
 
 (defn- register-shutdown-cleanup! []
@@ -403,40 +403,46 @@
     (try
       ;; CLI-server turns may bind an embedded host. Its cancellation is not process shutdown.
       (binding [host/*host* host/process-host]
-        (host/on-shutdown! delete-mcp-configs!))
+        (host/on-shutdown! delete-private-files!))
       (catch Exception e
         (reset! shutdown-cleanup-registered?* false)
         (throw e)))))
 
-(defn- mcp-config-dir []
-  (locking mcp-config-dir*
-    (let [dir @mcp-config-dir*]
+(defn- private-dir []
+  (locking private-dir*
+    (let [dir @private-dir*]
       (if (and dir (java.nio.file.Files/isDirectory dir no-follow))
         dir
         (do
           (register-shutdown-cleanup!)
-          (reset! mcp-config-dir*
+          (reset! private-dir*
                   (java.nio.file.Files/createTempDirectory
                     "isaac-mcp-" (into-array java.nio.file.attribute.FileAttribute [(posix-attr "rwx------")]))))))))
 
-(defn- write-mcp-config!
-  "Write a private per-turn bearer config in a private per-process directory."
-  [url nonce]
+(defn- write-private-file!
+  "Write an owner-only file in a private per-process directory. Returns its path."
+  [prefix suffix content]
   (let [file (java.nio.file.Files/createTempFile
-               (mcp-config-dir) "turn-" ".json"
+               (private-dir) prefix suffix
                (into-array java.nio.file.attribute.FileAttribute [(posix-attr "rw-------")]))
-        path (str (.toAbsolutePath file))
-        body {:mcpServers {:isaac {:type    "http"
-                                   :url     url
-                                   :headers {:Authorization (str "Bearer " nonce)}}}}]
-    (swap! live-mcp-configs* conj path)
+        path (str (.toAbsolutePath file))]
+    (swap! live-private-files* conj path)
     (try
-      (spit path (json/generate-string body))
-      (reset! last-mcp-config* {:path path :body body})
+      (spit path content)
       path
       (catch Exception e
-        (delete-mcp-config! path)
+        (delete-private-file! path)
         (throw e)))))
+
+(defn- write-mcp-config!
+  "Write a private per-turn bearer config."
+  [url nonce]
+  (let [body {:mcpServers {:isaac {:type    "http"
+                                   :url     url
+                                   :headers {:Authorization (str "Bearer " nonce)}}}}
+        path (write-private-file! "turn-" ".json" (json/generate-string body))]
+    (reset! last-mcp-config* {:path path :body body})
+    path))
 
 (defn- isaac-tool-name [name]
   (let [s (str name)]
@@ -471,7 +477,7 @@
     (mcp-route/stop-observing! turn-id)
     (try (mcp-listener/stop! turn-id) (catch Exception _))
     (try (mcp-turns/clear! turn-id) (catch Exception _))
-    (delete-mcp-config! path)))
+    (delete-private-file! path)))
 
 (defn- build-argv [cfg request streaming? mcp-config-path]
   (let [driven  (driven? request)
@@ -824,11 +830,65 @@
           (doseq [^java.lang.ProcessHandle kid kids]
             (try (.destroyForcibly kid) (catch Exception _))))))))
 
+(def ^:private hand-over-token
+  "Opens the token file as descriptor 3, unlinks it, and becomes the CLI."
+  "exec 3<\"$1\" && rm -f \"$1\" && shift && exec \"$@\"")
+
+(defn- executable-path
+  "Where the server's PATH finds the command. Run through a shell, a missing
+   command would be an exit code instead of a failed launch, so look first."
+  [command]
+  (let [candidates (if (str/includes? command "/")
+                     [(io/file command)]
+                     (map #(io/file % command)
+                          (str/split (or (get (.environment (ProcessBuilder. [])) "PATH") "") #":")))]
+    (or (some (fn [^java.io.File file]
+                (when (and (.isFile file) (.canExecute file)) (.getAbsolutePath file)))
+              candidates)
+        (throw (java.io.IOException. (str "Cannot run program \"" command "\": not found or not executable"))))))
+
+(defn- system-prompt-by-file
+  "build-argv puts the system prompt last."
+  [argv]
+  (let [[flag prompt] (take-last 2 argv)]
+    (if (= "--system-prompt" flag)
+      (let [path (write-private-file! "prompt-" "" prompt)]
+        {:argv (into (vec (drop-last 2 argv)) ["--system-prompt-file" path])
+         :files [path]})
+      {:argv (vec argv) :files []})))
+
+(defn- private-launch
+  "What a child may show in a process listing. Any process of the same user can
+   read its argv and its starting environment, so the login token goes over on
+   a descriptor and the system prompt in an owner-only file (isaac-9sve)."
+  [argv env]
+  (let [token   (get env oauth-token-env)
+        command (when-not (str/blank? token) (executable-path (first argv)))
+        launch  (assoc (system-prompt-by-file argv) :env env)]
+    (if-not command
+      launch
+      (try
+        (let [path (write-private-file! "token-" "" token)]
+          (-> launch
+              (update :files conj path)
+              (assoc :argv (into ["/bin/sh" "-c" hand-over-token "claude" path command] (rest (:argv launch)))
+                     :env (-> (dissoc env oauth-token-env)
+                              (assoc "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR" "3")))))
+        (catch Exception e
+          (run! delete-private-file! (:files launch))
+          (throw e))))))
+
 (defn- process-launch! [argv env in]
   (try
     (when-let [message @fake-launch-failure*]
       (throw (java.io.IOException. message)))
-    (process/process argv {:env env :err :string :in (or in "")})
+    (let [{:keys [argv env files]} (private-launch argv env)]
+      (try
+        (assoc (process/process argv {:env env :err :string :in (or in "")})
+               :private-files files)
+        (catch Exception e
+          (run! delete-private-file! files)
+          (throw e))))
     (catch java.io.IOException e
       (throw (ex-info "Claude Code launch failed" {:launch-failed true} e)))))
 
@@ -890,6 +950,7 @@
              (let [result @p]
                {:exit (:exit result) :out out :err (:err result)})))
          (finally
+           (run! delete-private-file! (:private-files p))
            (swap! run assoc :proc nil)))))))
 
 (defn- request-stdin [cfg request]

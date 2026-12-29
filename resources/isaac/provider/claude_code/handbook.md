@@ -42,6 +42,12 @@ below). Fields this module adds on top of the generic provider schema:
   omitted, and `ANTHROPIC_API_KEY` is never forwarded even if you list it
   explicitly. An empty list (`[]`) forwards nothing.
 
+`CLAUDE_CODE_OAUTH_TOKEN` never sits in the child's environment, wherever it
+came from: it goes over on a file descriptor, and the system prompt goes in an
+owner-only file (`--system-prompt-file`) deleted when the process ends. So
+`ps` shows neither. Any *other* name in `env` or `forward-env` is an ordinary
+environment variable, readable by every process of the same user.
+
 **How to change it.**
 
 ```
