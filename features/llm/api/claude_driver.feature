@@ -846,7 +846,6 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
       | type    | message.role | message.content             |
       | message | assistant    | Three moorings, all sound. |
 
-  @wip
   Scenario: an aside before a tool call is stored once on the streaming path (isaac-ftrd)
     Given a fake Claude Code on the path scripted with:
       | cycle | kind     | payload                                                        |
@@ -914,7 +913,6 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
       | event                      |
       | :claude/tool-call-rejected |
 
-  @wip
   Scenario: each thing said between tools is stored with its own call, and thinking is stored once (isaac-ihh2)
     Given the fake Claude Code reports tool calls only in its final result
     And a fake Claude Code on the path scripted with:

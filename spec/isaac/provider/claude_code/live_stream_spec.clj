@@ -216,6 +216,26 @@
       (should= 1 (count (str/split-lines (:in (first (sut/invocations))))))
       (should= 13 (get-in res [:usage :output-tokens]))))
 
+  (it "hands over what came with each tool call once, and never an answer already given"
+    (let [told   (atom [])
+          notes  (@#'sut/new-notes)
+          note!  #(@#'sut/note-event! notes %)
+          say!   #(note! {:type "assistant" :message {:content [{:type "text" :text %}]}})
+          tool   (@#'sut/noting-tool-fn notes #(swap! told conj %) (atom false) (fn [n _] n))]
+      (note! (se {:type "content_block_delta" :delta {:type "thinking_delta" :thinking "bilge first"}}))
+      (note! (se {:type "content_block_delta" :delta {:type "text_delta" :text "Dry."}}))
+      (say! "Dry.")
+      (should= "fs__read" (tool "fs__read" {}))
+      (tool "fs__read" {})
+      (say! "All done.")
+      (note! {:type "result" :result "All done."})
+      (say! "One more look.")
+      (say! "At the hatches.")
+      (tool "fs__read" {})
+      (should= [{:text "Dry." :reasoning "bilge first"}
+                {:text "One more look.\n\nAt the hatches." :reasoning ""}]
+               @told)))
+
   (it "streaming a tool-bearing turn costs no extra CLI invocation or usage"
     (let [request {:model "sonnet" :tools [{:type "function" :function {:name "fs__read"}}]
                    :messages [{:role "user" :content "hello"}]}

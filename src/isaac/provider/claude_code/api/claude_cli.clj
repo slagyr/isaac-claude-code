@@ -738,7 +738,12 @@
                                                         :raw       b})
                                                      (remove :error (mapcat event-tool-uses body)))
               aside                            (some #(when (= "text" (:kind %)) (:payload %)) rows)
-              hook                             (:on-tool-cycle (:drive @run))]
+              hook                             (:on-tool-cycle (:drive @run))
+              limits (keep (fn [{:keys [kind payload]}]
+                             (when (= "rate_limit" kind)
+                               {:type "rate_limit_event" :rate_limit_info (parse-payload kind payload)})) rows)]
+          (when (seq tcs)
+            (emit-now! run (concat acc init* limits body)))
           (when (and hook (seq tcs) (not @tools-in-result-only?*))
             (hook :before aside tcs))
           (doseq [evt body
@@ -755,9 +760,6 @@
                        [(if last?
                           (assoc result-event :usage (scripted-result-usage script))
                           {:type "result" :result "" :usage {}})])
-                limits (keep (fn [{:keys [kind payload]}]
-                               (when (= "rate_limit" kind)
-                                 {:type "rate_limit_event" :rate_limit_info (parse-payload kind payload)})) rows)
                 acc* (concat acc init* limits body (delta-usage-events rows) tail)]
             (if (or last? (:terminated? @run))
               acc*
@@ -1618,6 +1620,41 @@
       (assoc :stop-reason (if (seq tool-calls) :tool-use :end-turn))
       (assoc :tool-calls tool-calls)))
 
+(defn- new-notes
+  "What Claude Code wrote and thought since its last tool call. The run reports
+   its tool calls only when it ends, so the drive is told what came with each
+   call as the call arrives (isaac-ihh2)."
+  []
+  (atom {:text [] :reasoning ""}))
+
+(defn- note-event! [notes event]
+  (if (result-event? event)
+    (swap! notes assoc :text [])
+    (let [think (stream-json-delta-thinking event)
+          texts (when (= "assistant" (:type event))
+                  (keep #(when (= "text" (:type %)) (not-empty (:text %)))
+                        (get-in event [:message :content])))]
+      (when think (swap! notes update :reasoning str think))
+      (when (seq texts) (swap! notes update :text into texts)))))
+
+(defn- noting-tool-fn [notes before-tool-call told-reasoning?* tool-fn]
+  (if-not before-tool-call
+    tool-fn
+    (fn [name arguments]
+      (let [[{:keys [text reasoning]} _] (reset-vals! notes {:text [] :reasoning ""})]
+        (when (seq reasoning) (reset! told-reasoning?* true))
+        (when (or (seq text) (seq reasoning))
+          (before-tool-call {:text (str/join "\n\n" text) :reasoning reasoning})))
+      (tool-fn name arguments))))
+
+(defn- untold-reasoning
+  "Drops from the response the reasoning the drive already stored."
+  [response notes told-reasoning?*]
+  (cond
+    (not @told-reasoning?*)                 response
+    (str/blank? (:reasoning @notes))        (dissoc response :reasoning)
+    :else (assoc response :reasoning {:summary (:reasoning @notes)})))
+
 (defn- restore-reply [response]
   ;; Isaac's stream-response! replaces content with all deltas, including tool
   ;; asides already recorded on earlier cycles. Keep only the final cycle.
@@ -1631,7 +1668,7 @@
    registry (isaac-zocg); the driver maps mcp__isaac__ names to isaac names and
    never re-dispatches through the drive's tool-fn. Returns the same normalized
    loop-result and turn-usage contract as the default tool loop."
-  [chat-fn _followup-fn request tool-fn {:keys [cancelled? on-cycle mid-turn]
+  [chat-fn _followup-fn request tool-fn {:keys [cancelled? on-cycle mid-turn before-tool-call]
                                          :or   {cancelled? (constantly false)}}]
   (if (cancelled?)
     {:response     nil
@@ -1639,6 +1676,8 @@
      :usage        (empty-turn-usage)
      :cancelled?   true}
     (let [tool-calls*        (atom [])
+          notes              (new-notes)
+          told-reasoning?*   (atom false)
           cycle-n*           (atom 0)
           live-tool-cycles?* (atom false)
           fire-start!        (fn []
@@ -1666,9 +1705,11 @@
                                                          [] nil)))
                        ((:absorb! mid-turn) item answer)
                        (fire-start!))
-            request  (cond-> (vary-meta request assoc ::drive {:tool-fn tool-fn :on-tool-cycle on-tool-cycle})
+            request  (cond-> (vary-meta request assoc ::drive {:tool-fn       (noting-tool-fn notes before-tool-call told-reasoning?* tool-fn)
+                                                               :on-tool-cycle on-tool-cycle
+                                                               :on-event      #(note-event! notes %)})
                        mid-turn (vary-meta assoc ::mid-turn (assoc mid-turn :absorb! absorb!)))
-            response (restore-reply (chat-fn request))]
+            response (untold-reasoning (restore-reply (chat-fn request)) notes told-reasoning?*)]
         (if (or (:error response) (:unavailable? response))
           response
           (let [tool-calls (mapv (fn [tc]
@@ -1694,7 +1735,9 @@
                 (when-not @live-tool-cycles?*
                   (doseq [[i tc] (map-indexed vector tool-calls)]
                     (fire-on-cycle! on-cycle :end @cycle-n*
-                                    (cycle-response (assoc response :usage (zero-usage))
+                                    ;; The thinking is the turn's, not each call's:
+                                    ;; the last cycle carries it, once.
+                                    (cycle-response (-> response (assoc :usage (zero-usage)) (dissoc :reasoning))
                                                     [tc]
                                                     (get asides i)))
                     (fire-start!)))
@@ -1725,9 +1768,10 @@
       :else (let [{:keys [text usage]} (parse-json-output (:out result))]
               {:content text :model (:model request) :stop-reason :end-turn :tool-calls [] :usage usage}))))
 
-(defn- live-deltas [on-chunk]
+(defn- live-deltas [on-chunk on-event]
   (fn [line]
     (when-let [event (stream-json-event line)]
+      (on-event event)
       (when-let [think (not-empty (stream-json-delta-thinking event))]
         (on-chunk {:reasoning-delta think}))
       (when-let [text (not-empty (stream-json-delta-text event))]
@@ -1736,7 +1780,7 @@
 (defn- stream-once [request on-chunk cfg]
   (let [streaming? (or (driven? request) (:stream-non-tool-turns cfg) (:streamNonToolTurns cfg))
         result     (if streaming?
-                     (invoke! cfg request true (live-deltas on-chunk))
+                     (invoke! cfg request true (live-deltas on-chunk (or (:on-event (drive-fns request)) (fn [_]))))
                      (invoke! cfg request false))
         json?      (not streaming?)]
     (cond
