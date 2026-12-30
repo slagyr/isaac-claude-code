@@ -846,6 +846,7 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
       | type    | message.role | message.content             |
       | message | assistant    | Three moorings, all sound. |
 
+  @wip
   Scenario: an aside before a tool call is stored once on the streaming path (isaac-ftrd)
     Given a fake Claude Code on the path scripted with:
       | cycle | kind     | payload                                                        |
@@ -858,10 +859,11 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
       | event | text      |
       | aside | Checking. |
       | reply | Done.     |
+    And session "main" has 5 transcript entries
     And session "main" has transcript matching:
-      | type    | message.role | message.content |
-      | message | assistant    | Done.           |
-    And session "main" has no transcript entry containing "Checking."
+      | type    | message.role | message.content | message.content[0].text | message.content[1].name |
+      | message | assistant    |                 | Checking.               | exec__run               |
+      | message | assistant    | Done.           |                         |                         |
     And the memory comm receives one aside event with text "Checking."
     And the fake Claude Code was invoked exactly once
 
@@ -911,3 +913,27 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
     And the log has no entries matching:
       | event                      |
       | :claude/tool-call-rejected |
+
+  @wip
+  Scenario: each thing said between tools is stored with its own call, and thinking is stored once (isaac-ihh2)
+    Given the fake Claude Code reports tool calls only in its final result
+    And a fake Claude Code on the path scripted with:
+      | cycle | kind     | payload                                                         |
+      | 1     | thinking | start with the bilge                                            |
+      | 1     | text     | The bilge is dry.                                               |
+      | 1     | tool_use | {"name":"mcp__isaac__exec__run","input":{"command":"echo one"}} |
+      | 2     | text     | The hatches are closed.                                         |
+      | 2     | tool_use | {"name":"mcp__isaac__exec__run","input":{"command":"echo two"}} |
+      | 3     | text     | All secure.                                                     |
+    When the user sends "Check the ship" on session "main"
+    Then the response is "All secure."
+    And session "main" has 8 transcript entries
+    And session "main" has transcript matching:
+      | type      | message.role | message.content       | message.content[0].text | text                 |
+      | message   | user         | #"(?s).*Check the.*"  |                         |                      |
+      | reckoning |              |                       |                         | start with the bilge |
+      | message   | assistant    |                       | The bilge is dry.       |                      |
+      | message   | toolResult   | #"(?s).*one.*"        |                         |                      |
+      | message   | assistant    |                       | The hatches are closed. |                      |
+      | message   | toolResult   | #"(?s).*two.*"        |                         |                      |
+      | message   | assistant    | All secure.           |                         |                      |
