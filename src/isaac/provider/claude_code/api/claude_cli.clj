@@ -64,8 +64,6 @@
 (defonce ^:private stdin-messages* (atom []))
 (defonce ^:private last-cfg* (atom {}))
 (defonce ^:private last-mcp-config* (atom nil))
-(defonce ^:private drive-tool-fn* (atom nil))
-(defonce ^:private on-driven-tool-cycle* (atom nil))
 (defonce ^:private tools-in-result-only?* (atom false))
 
 (def ^:private remembered-keys
@@ -103,8 +101,6 @@
   (reset! stdin-messages* [])
   (reset! last-cfg* {})
   (reset! last-mcp-config* nil)
-  (reset! drive-tool-fn* nil)
-  (reset! on-driven-tool-cycle* nil)
   (reset! tools-in-result-only?* false)
   (reset! oauth-token-warned?* true))
 
@@ -294,6 +290,13 @@
   [request]
   (when (driven? request) (::mid-turn (meta request))))
 
+(defn- drive-fns
+  "The drive's :tool-fn, and the :on-tool-cycle hook only the fake CLI calls.
+   They ride as metadata for the same reason. Never keep them in shared state:
+   turns that start together would run each other's tools (isaac-cl9t)."
+  [request]
+  (::drive (meta request)))
+
 (defn- log-title-side-call! []
   ;; khgy: Claude Code has no documented flag to skip the per-invocation
   ;; title-generation side call. --no-session-persistence still writes an
@@ -470,7 +473,7 @@
                            :description (or (:description fn*) "")
                            :parameters  (or (:parameters fn*) {:type "object"})}))
                       (or (:tools request) []))
-        tool-fn (or @drive-tool-fn* (:tool-fn cfg) (fn [_name _args] ""))]
+        tool-fn (or (:tool-fn (drive-fns request)) (:tool-fn cfg) (fn [_name _args] ""))]
     (try
       (mcp-turns/register! turn-id {:session-key (:session-key cfg)
                                     :tool-fn     tool-fn
@@ -735,14 +738,14 @@
                                                         :raw       b})
                                                      (remove :error (mapcat event-tool-uses body)))
               aside                            (some #(when (= "text" (:kind %)) (:payload %)) rows)
-              hook                             @on-driven-tool-cycle*]
+              hook                             (:on-tool-cycle (:drive @run))]
           (when (and hook (seq tcs) (not @tools-in-result-only?*))
             (hook :before aside tcs))
           (doseq [evt body
                   b   (event-tool-uses evt)]
             (when-not (:error b)
               (swap! (:received @run) conj {:id (:id b) :name (:name b)})
-              (when-let [f @drive-tool-fn*]
+              (when-let [f (:tool-fn (:drive @run))]
                 (try
                   (f (isaac-tool-name (:name b)) (or (:input b) (:arguments b) {}))
                   (catch Exception _)))))
@@ -1402,7 +1405,7 @@
   (let [driven   (driven? request)
         run      (new-run)
         mid-turn (some->> (mid-turn-hooks request) (new-mid-turn run))
-        _        (swap! run assoc :mid-turn mid-turn)
+        _        (swap! run assoc :mid-turn mid-turn :drive (drive-fns request))
         on-line  (if mid-turn
                    (fn [line] (on-line line) (watch-line! mid-turn line))
                    on-line)
@@ -1630,89 +1633,83 @@
    loop-result and turn-usage contract as the default tool loop."
   [chat-fn _followup-fn request tool-fn {:keys [cancelled? on-cycle mid-turn]
                                          :or   {cancelled? (constantly false)}}]
-  (reset! drive-tool-fn* tool-fn)
-  (try
-    (if (cancelled?)
-      {:response     nil
-       :tool-calls   []
-       :usage        (empty-turn-usage)
-       :cancelled?   true}
-      (let [tool-calls*        (atom [])
-            cycle-n*           (atom 0)
-            live-tool-cycles?* (atom false)
-            fire-start!        (fn []
-                                 (let [n (swap! cycle-n* inc)]
-                                   (fire-on-cycle! on-cycle :start n request)
-                                   n))]
-        (reset! on-driven-tool-cycle*
-                (fn [phase aside tcs]
-                  (case phase
-                    :before (when (seq tcs)
-                              (reset! live-tool-cycles?* true)
-                              (fire-on-cycle! on-cycle :end @cycle-n*
-                                              (cycle-response {:content (or aside "")
-                                                               :model (:model request)
-                                                               :usage (zero-usage)}
-                                                              tcs
-                                                              aside)))
-                    :after (when-not (cancelled?)
-                             (fire-start!))
-                    nil)))
-        (fire-start!)
-        (let [absorb!  (fn [item answer]
-                         (when answer
-                           (fire-on-cycle! on-cycle :end @cycle-n*
-                                           (cycle-response {:content answer :model (:model request) :usage (zero-usage)}
-                                                           [] nil)))
-                         ((:absorb! mid-turn) item answer)
-                         (fire-start!))
-              request  (cond-> request
-                         mid-turn (vary-meta assoc ::mid-turn (assoc mid-turn :absorb! absorb!)))
-              response (restore-reply (chat-fn request))]
-          (if (or (:error response) (:unavailable? response))
-            response
-            (let [tool-calls (mapv (fn [tc]
-                                     (assoc tc :name (isaac-tool-name (:name tc))))
-                                   (:tool-calls response))
-                  usage      (or (:usage response) (zero-usage))
-                  usages     (not-empty (or (:cycle-usages response) []))
-                  turn-usage (if usages
-                               (reduce add-usage (empty-turn-usage) usages)
-                               (add-usage (empty-turn-usage) usage))
-                  cancelled  (boolean (cancelled?))]
-              (reset! tool-calls* tool-calls)
-              (if cancelled
-                {:response     nil
-                 :tool-calls   tool-calls
-                 :usage        turn-usage
-                 :cancelled?   true}
-                (let [asides (vec (or (:asides response) []))]
-                  ;; Replayed tool cycles never met the model: the usage on `response`
-                  ;; belongs to the turn's last cycle, not to each replayed one. Carry
-                  ;; zero usage here, as the live `:before` path does, so only the final
-                  ;; cycle stamps the session's prompt size (isaac-8cur).
-                  (when-not @live-tool-cycles?*
-                    (doseq [[i tc] (map-indexed vector tool-calls)]
-                      (fire-on-cycle! on-cycle :end @cycle-n*
-                                      (cycle-response (assoc response :usage (zero-usage))
-                                                      [tc]
-                                                      (get asides i)))
-                      (fire-start!)))
-                  (let [final (cycle-response response [] nil)
-                        gauge (:prompt-tokens (first usages))]
-                    (fire-on-cycle! on-cycle :end @cycle-n* final)
-                    ;; The response keeps the last cycle. The gauge is the first
-                    ;; request, which is the prompt the next Isaac turn repeats
-                    ;; (isaac-6ef2). A missing or empty cycle list leaves the
-                    ;; gauge unset so the agent keeps today's response stamp.
-                    (cond-> {:response   final
-                             :tool-calls tool-calls
-                             :usage      turn-usage}
-                      (and (number? gauge) (pos? gauge))
-                      (assoc :gauge-prompt-tokens gauge))))))))))
-    (finally
-      (reset! drive-tool-fn* nil)
-      (reset! on-driven-tool-cycle* nil))))
+  (if (cancelled?)
+    {:response     nil
+     :tool-calls   []
+     :usage        (empty-turn-usage)
+     :cancelled?   true}
+    (let [tool-calls*        (atom [])
+          cycle-n*           (atom 0)
+          live-tool-cycles?* (atom false)
+          fire-start!        (fn []
+                               (let [n (swap! cycle-n* inc)]
+                                 (fire-on-cycle! on-cycle :start n request)
+                                 n))
+          on-tool-cycle      (fn [phase aside tcs]
+                               (case phase
+                                 :before (when (seq tcs)
+                                           (reset! live-tool-cycles?* true)
+                                           (fire-on-cycle! on-cycle :end @cycle-n*
+                                                           (cycle-response {:content (or aside "")
+                                                                            :model (:model request)
+                                                                            :usage (zero-usage)}
+                                                                           tcs
+                                                                           aside)))
+                                 :after (when-not (cancelled?)
+                                          (fire-start!))
+                                 nil))]
+      (fire-start!)
+      (let [absorb!  (fn [item answer]
+                       (when answer
+                         (fire-on-cycle! on-cycle :end @cycle-n*
+                                         (cycle-response {:content answer :model (:model request) :usage (zero-usage)}
+                                                         [] nil)))
+                       ((:absorb! mid-turn) item answer)
+                       (fire-start!))
+            request  (cond-> (vary-meta request assoc ::drive {:tool-fn tool-fn :on-tool-cycle on-tool-cycle})
+                       mid-turn (vary-meta assoc ::mid-turn (assoc mid-turn :absorb! absorb!)))
+            response (restore-reply (chat-fn request))]
+        (if (or (:error response) (:unavailable? response))
+          response
+          (let [tool-calls (mapv (fn [tc]
+                                   (assoc tc :name (isaac-tool-name (:name tc))))
+                                 (:tool-calls response))
+                usage      (or (:usage response) (zero-usage))
+                usages     (not-empty (or (:cycle-usages response) []))
+                turn-usage (if usages
+                             (reduce add-usage (empty-turn-usage) usages)
+                             (add-usage (empty-turn-usage) usage))
+                cancelled  (boolean (cancelled?))]
+            (reset! tool-calls* tool-calls)
+            (if cancelled
+              {:response     nil
+               :tool-calls   tool-calls
+               :usage        turn-usage
+               :cancelled?   true}
+              (let [asides (vec (or (:asides response) []))]
+                ;; Replayed tool cycles never met the model: the usage on `response`
+                ;; belongs to the turn's last cycle, not to each replayed one. Carry
+                ;; zero usage here, as the live `:before` path does, so only the final
+                ;; cycle stamps the session's prompt size (isaac-8cur).
+                (when-not @live-tool-cycles?*
+                  (doseq [[i tc] (map-indexed vector tool-calls)]
+                    (fire-on-cycle! on-cycle :end @cycle-n*
+                                    (cycle-response (assoc response :usage (zero-usage))
+                                                    [tc]
+                                                    (get asides i)))
+                    (fire-start!)))
+                (let [final (cycle-response response [] nil)
+                      gauge (:prompt-tokens (first usages))]
+                  (fire-on-cycle! on-cycle :end @cycle-n* final)
+                  ;; The response keeps the last cycle. The gauge is the first
+                  ;; request, which is the prompt the next Isaac turn repeats
+                  ;; (isaac-6ef2). A missing or empty cycle list leaves the
+                  ;; gauge unset so the agent keeps today's response stamp.
+                  (cond-> {:response   final
+                           :tool-calls tool-calls
+                           :usage      turn-usage}
+                    (and (number? gauge) (pos? gauge))
+                    (assoc :gauge-prompt-tokens gauge)))))))))))
 
 ;; endregion ^^^^^ LoopDriver ^^^^^
 
