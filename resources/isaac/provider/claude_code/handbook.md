@@ -186,6 +186,25 @@ its own per-invocation title-generation side call even with
   `:claude/driver-exit`'s `:cycles` count against the transcript's own tool
   calls to confirm.
 
+## Messages during a turn
+
+**What it is.** A message sent while Claude Code works joins the running
+turn, as it does for other providers (`mid-turn-input: :join`). Isaac keeps
+the CLI's stdin open and hands the message over at once. Claude Code reads it
+after the tool that is running or, if it is already writing its answer,
+straight after that answer. The message enters the transcript when Claude
+Code confirms it read it (`--replay-user-messages`). If the turn is stopped
+first, the message stays waiting and runs as the next turn. To end a turn at
+once, use Stop: a typed "stop" is read only after the current step.
+
+### Troubleshooting
+
+- **A message waited for the next turn.** The crew may be set to
+  `mid-turn-input: :queue`, the turn may be one resumed after an interruption,
+  or the message arrived just as the turn finished.
+- **`:claude/mid-turn-message-unread` (warn).** Claude Code left a message
+  unread for a minute after its answer. The message runs as the next turn.
+
 ## Usage accounting and the gauge
 
 **What it is.** The real CLI puts each cycle's own prompt size on that

@@ -214,6 +214,9 @@
               (str/join "\n\n"))
          "\n</conversation_history>")))
 
+(defn- user-envelope [content]
+  {:type "user" :message {:role "user" :content content}})
+
 (defn- conversation->stream-json
   "One user envelope per turn. Claude Code runs a model turn per stdin
    envelope, so history in its own envelope made a hidden extra request
@@ -227,7 +230,7 @@
       (let [live    (content->text (:content (peek msgs)))
             history (history-block (pop msgs))
             content (if history (str history "\n\n" live) live)]
-        (json/generate-string {:type "user" :message {:role "user" :content content}})))))
+        (json/generate-string (user-envelope content))))))
 
 (defn- zero-usage []
   {:prompt-tokens 0 :output-tokens 0})
@@ -285,6 +288,12 @@
 (defn- driven? [request]
   (boolean (seq (:tools request))))
 
+(defn- mid-turn-hooks
+  "The drive's hooks for input that arrives while Claude Code works. They ride
+   as metadata: they belong to this one call, and are no part of the prompt."
+  [request]
+  (when (driven? request) (::mid-turn (meta request))))
+
 (defn- log-title-side-call! []
   ;; khgy: Claude Code has no documented flag to skip the per-invocation
   ;; title-generation side call. --no-session-persistence still writes an
@@ -295,7 +304,7 @@
             :found false
             :note "no CLI switch; --no-session-persistence still emits ai-title"))
 
-(defn- flag-args [streaming? driven? mcp-config-path]
+(defn- flag-args [streaming? driven? mcp-config-path mid-turn?]
   ;; `--tools ""` disables ALL built-in tools (the real CLI flag; the prior
   ;; `--disallowed-tools all` denied a tool literally named "all" — i.e. nothing,
   ;; and warned). With no tools there is no tool loop, so the --print run is a
@@ -310,6 +319,9 @@
     driven? (into ["--input-format" "stream-json"
                    "--strict-mcp-config"
                    "--permission-mode" "bypassPermissions"])
+    ;; The CLI echoes each user message as it reads it: the ack that places a
+    ;; mid-turn message in the transcript (isaac-vsed).
+    mid-turn? (conj "--replay-user-messages")
     (and driven? mcp-config-path) (into ["--mcp-config" mcp-config-path])
     :always (into ["--tools" ""
                    "--no-session-persistence"])))
@@ -484,7 +496,7 @@
         system  (build-system-prompt request)
         base    (into [(command-path cfg)]
                       (concat (extra-args cfg)
-                              (flag-args streaming? driven mcp-config-path)
+                              (flag-args streaming? driven mcp-config-path (some? (mid-turn-hooks request)))
                               ["--model" (:model request)]))]
     (if (seq (str/trim system))
       (into base ["--system-prompt" system])
@@ -673,6 +685,30 @@
 (defn- result-shaped? [evt]
   (= "result" (:type evt)))
 
+(defn- emit-now!
+  "Hands the fake's output so far to the reader, as a live process would."
+  [run events]
+  (let [{:keys [on-line emitted]} @run]
+    (when on-line
+      (run! #(on-line (json/generate-string %)) (drop (or emitted 0) events))
+      (swap! run assoc :emitted (count events)))))
+
+(def ^:private fake-message-wait-ms 10000)
+
+(defn- fake-reads-message!
+  "The fake holds its script until a message arrives on stdin, then echoes it as
+   the real CLI does. A message that lands while the answer is being written is
+   read after that answer's result event."
+  [run events answer-event]
+  (emit-now! run events)
+  (let [line   (.poll ^java.util.concurrent.LinkedBlockingQueue (:stdin @run)
+                      fake-message-wait-ms java.util.concurrent.TimeUnit/MILLISECONDS)
+        events (vec (concat events
+                            (when answer-event [answer-event])
+                            (when line [(assoc (json/parse-string line true) :isReplay true)])))]
+    (emit-now! run events)
+    events))
+
 (defn- simulate-driven-script!
   "One-process fake: every scripted cycle, MCP tool_use dispatched through the
    drive tool-fn (the registry path), stop if the process was terminated."
@@ -722,7 +758,10 @@
                 acc* (concat acc init* limits body (delta-usage-events rows) tail)]
             (if (or last? (:terminated? @run))
               acc*
-              (recur (rest remaining) acc*))))))))
+              (recur (rest remaining)
+                     (if (some #(= "waits_for_message" (:kind %)) rows)
+                       (fake-reads-message! run acc* (when (empty? tcs) result-event))
+                       acc*)))))))))
 
 (defn- stream-json-without-verbose? [arg-map]
   (and (= "stream-json" (get arg-map "--output-format"))
@@ -742,7 +781,8 @@
     (and (seq lines) (not (every? envelope-stdin-line? lines)))))
 
 (defn- new-run []
-  (let [run (atom {:proc nil :terminated? false :received (atom [])})]
+  (let [run (atom {:proc nil :terminated? false :received (atom [])
+                   :stdin (java.util.concurrent.LinkedBlockingQueue.)})]
     (reset! last-run* run)
     run))
 
@@ -767,7 +807,8 @@
                               (cycle-events (if (or json-out? mcp-config?)
                                               rows
                                               (remove #(= "tool_use" (:kind %)) rows)))))]
-    (capture-stdin! in)
+    ;; An open stdin has already captured the prompt and what came after it.
+    (when-not (:mid-turn @run) (capture-stdin! in))
     (cond
       (stream-json-without-verbose? arg-map)
       {:exit 1 :out "" :err STREAM-JSON-NEEDS-VERBOSE}
@@ -878,13 +919,14 @@
           (run! delete-private-file! (:files launch))
           (throw e))))))
 
-(defn- process-launch! [argv env in]
+(defn- process-launch! [argv env in keep-input-open?]
   (try
     (when-let [message @fake-launch-failure*]
       (throw (java.io.IOException. message)))
     (let [{:keys [argv env files]} (private-launch argv env)]
       (try
-        (assoc (process/process argv {:env env :err :string :in (or in "")})
+        (assoc (process/process argv (cond-> {:env env :err :string}
+                                       (not keep-input-open?) (assoc :in (or in ""))))
                :private-files files)
         (catch Exception e
           (run! delete-private-file! files)
@@ -892,11 +934,117 @@
     (catch java.io.IOException e
       (throw (ex-info "Claude Code launch failed" {:launch-failed true} e)))))
 
+(def unread-timeout-ms
+  "How long after an answer Claude Code may leave a handed-over message unread
+   before Isaac closes its stdin, so a message it ignores can't hold the turn."
+  60000)
+
+(defn- stream-input
+  "A process's stdin. Writes keep their order and happen off the calling
+   thread, which may be the one that must drain the process's output."
+  [^java.io.OutputStream out]
+  (let [writer (agent nil)
+        later! (fn [f]
+                 (send-off writer (fn [_]
+                                    (try (f)
+                                         (catch java.io.IOException e
+                                           (log/warn :claude/stdin-closed :ex-class (.getName (class e)))))
+                                    nil)))]
+    {:write! (fn [line]
+               (later! #(do (.write out (.getBytes (str line "\n") "UTF-8"))
+                            (.flush out))))
+     :close! (fn [] (later! #(.close out)))}))
+
+(defn- fake-input
+  "The fake CLI's stdin: captured for assertions, and queued for its script."
+  [run]
+  {:write! (fn [line]
+             (when-let [message (parse-stdin-line line)]
+               (swap! stdin-messages* conj message))
+             (.put ^java.util.concurrent.LinkedBlockingQueue (:stdin @run) line))
+   :close! (fn [])})
+
+(defn- new-mid-turn
+  "One turn's open stdin. :unread are the messages handed over and not yet
+   echoed, oldest first; :answer is a finished answer no message has followed."
+  [run hooks]
+  {:run run :hooks hooks :state (atom {:input nil :offered #{} :unread [] :answer nil})})
+
+(defn- close-input! [{:keys [state]}]
+  (locking state
+    (when-let [{:keys [close!]} (:input @state)]
+      (swap! state assoc :input nil)
+      (close!))))
+
+(defn- offer-waiting!
+  "Hands Claude Code each waiting message it doesn't have yet. With close?, and
+   nothing left unread, stdin closes in the same step, so a message can't slip
+   in between: it stays waiting and runs as the next turn. Returns the messages
+   still unread."
+  [{:keys [state hooks]} close?]
+  (let [waiting ((:waiting hooks))]
+    (locking state
+      (when-let [{:keys [write! close!]} (:input @state)]
+        (doseq [{:keys [id content] :as item} waiting
+                :when (not (contains? (:offered @state) id))]
+          (let [uuid (str (java.util.UUID/randomUUID))]
+            (swap! state #(-> % (update :offered conj id) (update :unread conj (assoc item :uuid uuid))))
+            (write! (json/generate-string (assoc (user-envelope content) :uuid uuid)))))
+        (when (and close? (empty? (:unread @state)))
+          (swap! state assoc :input nil)
+          (close!)))
+      (:unread @state))))
+
+(defn- open-input!
+  "Sends the prompt, then whatever is already waiting."
+  [{:keys [state] :as mid-turn} input prompt]
+  (when prompt ((:write! input) prompt))
+  (locking state (swap! state assoc :input input))
+  (offer-waiting! mid-turn false))
+
+(defn- close-if-unread!
+  "Claude Code reads a message right after its answer. One it never reads must
+   not keep the process, and the turn, waiting."
+  [{:keys [state] :as mid-turn} unread]
+  (future
+    (Thread/sleep (long unread-timeout-ms))
+    (when (and (:input @state) (some (set unread) (:unread @state)))
+      (log/warn :claude/mid-turn-message-unread :count (count (:unread @state)))
+      (close-input! mid-turn))))
+
+(defn- on-answer! [{:keys [state] :as mid-turn} event]
+  (if (true? (:is_error event))
+    (close-input! mid-turn)
+    (do
+      (swap! state assoc :answer (not-empty (str (:result event))))
+      (when-let [unread (seq (offer-waiting! mid-turn true))]
+        (close-if-unread! mid-turn unread)))))
+
+(defn- on-message-read! [{:keys [run state hooks]} uuid]
+  (when-not (:terminated? @run)
+    (when-let [item (first (filter #(= uuid (:uuid %)) (:unread @state)))]
+      (let [answer (:answer @state)]
+        (swap! state #(-> % (assoc :answer nil) (update :unread (partial filterv (complement #{item})))))
+        ((:absorb! hooks) item answer)))))
+
+(defn- watch-line!
+  "Follows the CLI's output for the two events that matter to its stdin: an
+   answer finished, or a message was read."
+  [mid-turn line]
+  (when (or (str/includes? line "\"isReplay\"") (str/includes? line "\"result\""))
+    (let [event (try (json/parse-string line true) (catch Exception _ nil))]
+      (cond
+        (= "result" (:type event)) (on-answer! mid-turn event)
+        (:isReplay event)          (on-message-read! mid-turn (:uuid event))))))
+
 (defn- start-process! [run argv env in]
-  (let [p (process-launch! argv env in)
+  (let [mid-turn (:mid-turn @run)
+        p (process-launch! argv env in (some? mid-turn))
         [before _] (swap-vals! run (fn [state]
                                       (if (:terminated? state) state (assoc state :proc p))))]
     (when (:terminated? before) (destroy-process! p))
+    (when mid-turn
+      (open-input! mid-turn (stream-input (:in p)) in))
     p))
 
 (defn- install-cancel-hook! [cfg run]
@@ -936,8 +1084,10 @@
      (let [_      (when-let [message @fake-launch-failure*]
                     (throw (ex-info "Claude Code launch failed" {:launch-failed true}
                                     (java.io.IOException. message))))
+           _      (swap! run assoc :on-line on-line)
+           _      (when-let [mid-turn (:mid-turn @run)] (open-input! mid-turn (fake-input run) nil))
            result (simulate-fake-cli! argv in run)]
-       (run! on-line (str/split-lines (or (:out result) "")))
+       (run! on-line (drop (or (:emitted @run) 0) (str/split-lines (or (:out result) ""))))
        result)
 
      :else
@@ -1249,8 +1399,16 @@
 (defn- invoke!
   ([cfg request streaming?] (invoke! cfg request streaming? (fn [_])))
   ([cfg request streaming? on-line]
-  (let [driven (driven? request)
-        run    (new-run)
+  (let [driven   (driven? request)
+        run      (new-run)
+        mid-turn (some->> (mid-turn-hooks request) (new-mid-turn run))
+        _        (swap! run assoc :mid-turn mid-turn)
+        on-line  (if mid-turn
+                   (fn [line] (on-line line) (watch-line! mid-turn line))
+                   on-line)
+        stop-listening (if mid-turn
+                         ((:on-waiting (:hooks mid-turn)) #(offer-waiting! mid-turn false))
+                         (fn []))
         mcp    (try
                  (when driven (register-mcp-turn! cfg request run))
                  (catch Exception e {:init-error e}))]
@@ -1291,6 +1449,8 @@
                             (mcp-init-weather e))}
                 (throw e)))
             (finally
+              (stop-listening)
+              (when mid-turn (close-input! mid-turn))
               (when (:turn-id mcp) (cleanup-mcp-turn! mcp))))]
       (when (and driven (:weather result))
         (log/warn :claude/turn-weather
@@ -1357,6 +1517,19 @@
                  usage)
                more))
       {:deltas deltas :reasoning reasoning :usage usage})))
+
+(defn- final-answer-lines
+  "The lines of the last answer. A message read after an answer starts another
+   one in the same run, and the earlier answer is already in the transcript."
+  [lines]
+  (let [ends (keep-indexed (fn [i line]
+                             (when (and (str/includes? line "\"result\"")
+                                        (= "result" (:type (stream-json-event line))))
+                               i))
+                           lines)]
+    (if (< 1 (count ends))
+      (drop (inc (last (butlast ends))) lines)
+      lines)))
 
 (defn- parse-stream-json-response [out model]
   (let [events       (parse-stream-events out)
@@ -1455,7 +1628,7 @@
    registry (isaac-zocg); the driver maps mcp__isaac__ names to isaac names and
    never re-dispatches through the drive's tool-fn. Returns the same normalized
    loop-result and turn-usage contract as the default tool loop."
-  [chat-fn _followup-fn request tool-fn {:keys [cancelled? on-cycle]
+  [chat-fn _followup-fn request tool-fn {:keys [cancelled? on-cycle mid-turn]
                                          :or   {cancelled? (constantly false)}}]
   (reset! drive-tool-fn* tool-fn)
   (try
@@ -1486,7 +1659,16 @@
                              (fire-start!))
                     nil)))
         (fire-start!)
-        (let [response (restore-reply (chat-fn request))]
+        (let [absorb!  (fn [item answer]
+                         (when answer
+                           (fire-on-cycle! on-cycle :end @cycle-n*
+                                           (cycle-response {:content answer :model (:model request) :usage (zero-usage)}
+                                                           [] nil)))
+                         ((:absorb! mid-turn) item answer)
+                         (fire-start!))
+              request  (cond-> request
+                         mid-turn (vary-meta assoc ::mid-turn (assoc mid-turn :absorb! absorb!)))
+              response (restore-reply (chat-fn request))]
           (if (or (:error response) (:unavailable? response))
             response
             (let [tool-calls (mapv (fn [tc]
@@ -1574,7 +1756,10 @@
             (on-chunk {:text-delta text}))
           response)
         (let [lines   (str/split-lines (:out result))
-              {:keys [deltas reasoning usage]} (parse-stream-json-output lines)
+              final   (final-answer-lines lines)
+              one?    (= (count final) (count lines))
+              {:keys [reasoning usage]} (parse-stream-json-output lines)
+              {:keys [deltas]} (parse-stream-json-output final)
               parsed  (parse-stream-json-response (:out result) (:model request))
               content (or (not-empty (str/join deltas))
                           (:content parsed)
@@ -1583,7 +1768,7 @@
           ;; Forward that final reply once when there were no live text deltas.
           (when (and (empty? deltas) (seq (:content parsed)))
             (on-chunk {:text-delta (:content parsed)}))
-          (let [response (if (seq (:tool-calls parsed))
+          (let [response (if (or (seq (:tool-calls parsed)) (not one?))
                            parsed
                            {:content content :model (:model request) :stop-reason :end-turn :tool-calls [] :usage usage})
                 response (cond-> response
@@ -1625,7 +1810,7 @@
 (defn probe! [cfg]
   (let [argv   (into [(command-path cfg)]
                      (concat (extra-args cfg)
-                             (flag-args true false nil)
+                             (flag-args true false nil false)
                              ["--model" "haiku" "ok"]))
         env    (subprocess-env cfg)]
     (record-invocation! {:argv argv :env env :in ""})

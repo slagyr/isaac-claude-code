@@ -30,7 +30,6 @@ Feature: A message sent while Claude Code works joins the running turn
       | name | crew    |
       | main | thinker |
 
-  @wip
   Scenario: a message sent while a tool runs reaches Claude before its next step
     Given a fake Claude Code on the path scripted with:
       | cycle | kind              | payload                                                     |
@@ -59,7 +58,6 @@ Feature: A message sent while Claude Code works joins the running turn
       | input | stop, paint the mast instead |
       | state | absorbed                     |
 
-  @wip
   Scenario: a message sent while Claude writes its answer is answered in the same turn
     Given a fake Claude Code on the path scripted with:
       | cycle | kind              | payload     |

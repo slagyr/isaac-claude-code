@@ -111,7 +111,7 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
   Scenario: cancel mid-loop terminates the process and the turn ends cancelled
     Given a fake Claude Code on the path scripted with:
       | cycle | kind     | payload                                             |
-      | 1     | tool_use | {"name":"exec__run","input":{"command":"sleep 30"}} |
+      | 1     | tool_use | {"name":"exec__run","input":{"command":"while :; do sleep 1; done"}} |
       | 2     | text     | never sent                                          |
     When the user sends "slow" on session "main"
     And the turn is cancelled on session "main" after 1 tool call
@@ -121,7 +121,7 @@ Feature: Claude Code drives the tool loop against isaac's MCP tools (isaac-5xn7)
     And the fake Claude Code was terminated
     And session "main" has transcript matching:
       | type     | message.role | message.content |
-      | toolCall |              | #"sleep 30"     |
+      | toolCall |              | #"while :; do sleep 1; done"     |
     And the log has entries matching:
       | event                    | provider |
       | :claude/driver-terminated | claude   |
