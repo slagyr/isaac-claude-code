@@ -39,7 +39,7 @@
                                                                   :deps/root "spec-support"}
                       speclj/speclj {:mvn/version "3.13.0"}
                       babashka/process {:mvn/version "0.5.22"}
-                      io.github.slagyr/gherclj {:git/tag "v1.5.0" :git/sha "c1df8cc"}
+                      io.github.slagyr/gherclj {:git/tag "v1.5.1" :git/sha "b7e4124"}
                       io.github.cleancoders/c3kit-wire {:git/tag "2.5.1" :git/sha "1fae444"}
                       marigold.bridge/marigold.bridge {:git/url "https://github.com/slagyr/isaac-foundation.git"
                                                        :git/sha "edc18481808a050f8c2fd657f2e966e6040fcfc3"
@@ -75,7 +75,7 @@
                                                               :deps/root "spec"}
                            speclj/speclj {:mvn/version "3.13.0"}
                            babashka/process {:mvn/version "0.5.22"}
-                           io.github.slagyr/gherclj {:git/tag "v1.5.0" :git/sha "c1df8cc"}
+                           io.github.slagyr/gherclj {:git/tag "v1.5.1" :git/sha "b7e4124"}
                            io.github.cleancoders/c3kit-wire {:git/tag "2.5.1" :git/sha "1fae444"}
                            org.babashka/http-client {:mvn/version "0.4.22"}
                            marigold.bridge/marigold.bridge {:git/url "https://github.com/slagyr/isaac-foundation.git"
